@@ -1,79 +1,85 @@
-import threading, html, torch
-import ipywidgets as w
-from IPython.display import display
-from transformers import AutoTokenizer, AutoModelForCausalLM, TextIteratorStreamer
+import threading
+import streamlit as st
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
-MODEL="Qwen/Qwen2.5-0.5B-Instruct"
-DEV="cuda" if torch.cuda.is_available() else "cpu"
-SYS="You are a helpful assistant"
-JSON='{"summary": "...", "key points": ["...", "...", "..."]}'
+MODEL="HuggingFaceTB/SmolLM2-360M-Instruct"
+SUBJECTS=["General", "Math", "Science", "History", "English", "Computer Science"]
+LEVELS={"Beginner": "Use very simple words and one everyday example.",
+       "Intermediate": "Give a clear explanation with a short example.",
+       "Advanced": "Give a detailed, technically accurate explanation."} 
+MAX_HISTORY=6
 
-tok=AutoTokenizer.from_pretrained(MODEL)
-model=AutoModelForCausalLM.from_pretrained(MODEL).to(DEV).eval()
+@st.cache_resource(show_spinner="Loading local Model (first run downloads it once)...")
+def load_model():
+    device="cuda" if torch.cuda.is_available() else "cpu"
+    dtype=torch.float16 if device=="cuda" else torch.float32
+    tok=AutoTokenizer.from_pretrained(MODEL)
+    return tok, AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=dtype).to(device), device
 
-TYPES = {
-    "Zero-shot": lambda t: (SYS, t),
-    "Instruction-based": lambda t: (SYS, f"{t}\n\nInstructions:\n- Keep it under 80 words.\n- Use simple language.\n- Start with a one-line summary."),
-    "Role-based": lambda t: ("You are a patient science teacher who explains things to 12-year-olds.", t),
-    "Few-shot": lambda t: (SYS, f"Q: What is gravity?\nA: The force that pulls objects toward each other.\n\nQ: What is photosynthesis?\nA: How plants turn sunlight, water and CO2 into food.\n\nQ: {t}\nA:"),
-    "Chain-of-thought": lambda t: (SYS, f"{t}\n\nThink step by step, then give the final answer on a new line starting with 'Answer:'."),
-    "Format-constrained": lambda t: (SYS, f"{t}\n\nRespond ONLY with JSON: {JSON}"),
-}
+def build_messages(history: list, question: str, subject: str, level: str)->list:
+    system=(f"You are a friendly {subject} teaching assistant. {LEVELS[level]} "
+            "Answer in short numbered points and finish every pooint completely.")
+    return [{"role": "system", "content": system}, *history[-MAX_HISTORY:],
+            {"role": "user", "content": question}]
 
-def box_html(t):
-    return f"<div style='white-space:pre-wrap;font-size:13px;padding:8px;border:1px solid #8884;border-radius:6px;min-height:80px'>{html.escape(t)}</div>"
+def stream_answer(messages: list, temperature: float, max_tokens: int):
+    tok, model, device=load_model()
+    inputs=tok.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt", return_dict=True).to(device)
+    streamer=TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=True)
+    kwargs=dict(**inputs, streamer=streamer, max_new_tokens=max_tokens, do_sample=temperature > 0, pad_token_id=tok.eos_token_id)
+    if temperature>0:
+        kwargs["temperature"]=temperature
+    threading.Thread(target=model.generate, kwargs=kwargs, daemon=True).start()
+    yield from streamer
 
-def run(system, user, temp, n, seed, stream, box):
-    msgs=[{"role": "system", "content": system}, {"role": "user", "content": user}]
-    text=tok.apply_chat_template(msgs, tokenize=False, add_generation_prompts=True)
-    inp=tok(text, return_tensors="pt").to(DEV)
-    s=temp>0
-    kw=dict(**inp, max_new_tokens=n, pad_token_id=tok.eos_token_id, repetition_penalty=1.0,
-            top_k=0 if s else None, top_p=1.0 if s else None)
-    if seed:
-        torch.manual_seed(seed)
-        if stream:
-            box.value=box.html("")
-            st=TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=True)
+def looks_incomplete(text: str)->bool:
+    t=text.strip()
+    if len(t)<10 or t.count("**")%2:
+        return True
+    return not t.endswith({".", "!" "?", "}", "'", "*"})
 
-            def work():
-                try:
-                    with torch.no_grad():
-                        model.generate(**kw, streamer=st)
-                except Exception as e:
-                    st.on_finalized_text(f"\n[error: {e}]", stream_end=True)
+def sidebar()->dict:
+    sb=st.sidebar
+    sb.header("Settings")
+    cfg={"subject": sb.selectbox("Subject", SUBJECTS),
+         "level": sb.radio("Explanation level", list(LEVELS)),
+         "max_tokens": sb.slider("Max answer length (tokens)", 128, 1024, 512, 64)}
+    if sb.button("Clear chat"):
+        st.session_state.chat = []
+        st.rerun()
+    text = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in st.session_state.chat)
+    sb.download_button("Download chat", text or "No messages yet.", "chat.txt")
+    return cfg
 
-            t=threading.Thread(target=work)
-            t.start()
-            out=""
-            for p in st:
-                out+=p
-                box.value=box.html(out)
-            t.join()
-        else:
-            box.value=box.html("Generating...")
-            with torch.no_grad():
-                o=model.generate(**kw)
-            box.value=box.html(tok.decode(0[0][inp.input_ids_shape[1]:], skip_special_tokens=True))
 
-def temperatue_prompt_activity():
-    sty={"description_width": "90px"}
-    stream=w.Checkbox(value=True, description="Stream output", indent=False)
-    fixed=w.Checkbox(value=True, description="Fixed seed", indent=False)
-    maxtok=w.IntSlider(value=120, min=30, max=300, step=0.1, description="Max tokens", style=sty)
-    slider=lambda v, d: w.FloatSlider(value=v, min=0, max=2, step=0.1, description=d, style=sty, layout=w.Layout(width="95%"))
-    args=lambda: (maxtok.value, 42 if fixed.value else None, stream.value)
+def main():
+    st.set_page_config(page_title="AI Teaching Assistant", page_icon="🎓")
+    st.title("🎓 AI Teaching Assistant")
+    st.caption("Ask me anything. Answers come from a model running on your own computer.")
+    st.session_state.setdefault("chat", []); cfg = sidebar()
 
-    def on_click(btn, fn):
-        def h(_):
-            btn.disabled=True
-            try:
-                fn()
-            finally:
-                btn.disabled=False
-        btn.on_click(h)
+    if not st.session_state.chat:
+        st.info("Type a question below to get started.")
+    for m in st.session_state.chat:
+        st.chat_message(m["role"]).markdown(m["content"])
 
-    p1=w.Tetures(value="Write he opening of a short story about a robot learning to paint.",
-                 layout=w.Layout(width="95%", height="70px"))
-    temps=[slider(v, f"Temp {i + 1}") for i, v in enumerate((0, 0.7, 1.5))]
-    b1=w.Button(description="Compare temperatues", button_style="primary")
+    question = st.chat_input("Enter your question here...")
+    if not question:
+        return
+    st.chat_message("user").markdown(question)
+    messages = build_messages(st.session_state.chat, question, cfg["subject"], cfg["level"])
+
+    with st.chat_message("assistant"):
+        try:
+            answer = st.write_stream(stream_answer(messages, cfg["temperature"], cfg["max_tokens"]))
+        except Exception as e:
+            return st.error(f"Could not generate an answer: {type(e).__name__}: {e}")
+        if looks_incomplete(answer):
+            st.warning("This answer may be cut off. Raise 'Max answer length' in the sidebar and ask again.")
+    st.session_state.chat += [{"role": "user", "content": question},
+                              {"role": "assistant", "content": answer}]
+
+
+if __name__ == "__main__":
+    main()
